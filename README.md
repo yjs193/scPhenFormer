@@ -1,6 +1,6 @@
 # scPhenFormer：Pathway-Informed Patient Phenotype Prediction from Single-Cell Transcriptomes
 
-The official code for "Adaptive Signature Learning for Niche-aware Spatial Transcriptomics Deconvolution".
+The official code for "Pathway-Informed Patient Phenotype Prediction from Single-Cell Transcriptomes".
 
 **scPhenFormer** is a deep learning framework that learns pathway representations from single-cell transcriptomes and aggregates pathway-aligned instances for patient phenotype prediction.
 
