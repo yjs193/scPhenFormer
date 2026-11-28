@@ -13,7 +13,7 @@ The official code for "Pathway-Informed Patient Phenotype Prediction from Single
 - **Pathway and Gene-Context Integration**
 
 The workflow of scPhenFormer includes:
-1. data.py: preprocess scRNA-seq data, construct gene–pathway mappings, and prepare patient-level cell samples.
+1. data.py: preprocess scRNA-seq data, construct gene–pathway mappings, and load fixed patient-level cell subsets.
 2. model.py: implement pathway-informed representation learning, patient-level pathway aggregation, and phenotype prediction.
 3. main_pretrain.py: pretrain the pathway encoder through masked gene-expression reconstruction.
 4. main_finetune.py: fine-tune the pretrained model for patient phenotype prediction and evaluate the performance.
@@ -65,6 +65,12 @@ python scripts/main_pretrain.py \
 ```
 
 ## Patient phenotype prediction
+
+Provide a prepared H5AD containing one fixed subset of 300, 400 or 500 cells per
+patient, matching `--cells-per-patient`. The same cells are used throughout
+training and single-pass validation/test evaluation, without repeated cell
+sampling or averaging predictions across cell subsets. Models are selected by
+minimum validation loss (cross-entropy).
 
 ```bash
 python scripts/main_finetune.py \

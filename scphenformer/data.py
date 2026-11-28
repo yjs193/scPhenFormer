@@ -158,6 +158,12 @@ class PatientDataset(CellDataset):
         self.cells_per_patient = int(cells_per_patient)
         if self.cells_per_patient < 1:
             raise ValueError("Cells per patient must be positive")
+        mismatched = {patient: len(rows) for patient, rows in self.rows.items() if len(rows) != self.cells_per_patient}
+        if mismatched:
+            raise ValueError(
+                f"Provide a predefined fixed subset of exactly {self.cells_per_patient} cells per patient; "
+                f"cell counts do not match for {list(mismatched.items())[:5]}"
+            )
         if not 1 <= context_genes <= len(self.var):
             raise ValueError("Requested context genes must fit the expression gene axis")
         if reuse_hvg:
@@ -181,7 +187,6 @@ class PatientDataset(CellDataset):
         if self._adata is not None:
             self._adata.file.close()
             self._adata = None
-        self.sampling_seed = None
 
     def subset(self, split: str) -> "PatientDataset":
         patients = self.obs.loc[self.obs["split"].eq(split), "patient_id"].unique().tolist()
@@ -199,12 +204,7 @@ class PatientDataset(CellDataset):
 
     def __getitem__(self, index: int) -> dict:
         patient = self.patient_ids[index]
-        available = self.rows[patient]
-        if self.sampling_seed is None:
-            rows = np.random.choice(available, self.cells_per_patient, replace=len(available) < self.cells_per_patient)
-        else:
-            rng = np.random.default_rng(np.random.SeedSequence([self.sampling_seed, index]))
-            rows = rng.choice(available, self.cells_per_patient, replace=len(available) < self.cells_per_patient)
+        rows = self.rows[patient]
         matrix = self._matrix(rows)
         cells = [_row_to_tokens(matrix[row], self.column_to_token, self.maximum_genes) for row in range(len(rows))]
         context = matrix[:, self.context_columns].toarray().astype(np.float32)

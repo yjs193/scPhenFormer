@@ -34,8 +34,6 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--warmup-epochs", type=int, default=1)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--validation-bags", type=int, default=2)
-    parser.add_argument("--test-bags", type=int, default=5)
     parser.add_argument("--cell-chunk-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
@@ -45,39 +43,33 @@ def arguments() -> argparse.Namespace:
 
 @torch.no_grad()
 def evaluate(
-    model: ScPhenFormer, loader: DataLoader, device: torch.device, bags: int, sampling_seed: int
+    model: ScPhenFormer, loader: DataLoader, device: torch.device
 ) -> tuple[dict, pd.DataFrame]:
-    if bags < 1:
-        raise ValueError("Evaluation requires at least one sampled cell set")
     model.eval()
-    probabilities = {}
-    labels = {}
+    probabilities = []
+    truth = []
     order = []
-    for bag in range(bags):
-        loader.dataset.sampling_seed = sampling_seed + bag
-        for batch in loader:
-            batch = move(batch, device)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                output = model(
-                    batch["gene_ids"], batch["expression"], batch["valid_genes"],
-                    batch["context_expression"], batch["cell_mask"],
-                )
-            values = output["logits"].float().softmax(-1).cpu().numpy()
-            for patient, label, vector in zip(batch["patient_ids"], batch["labels"].cpu().tolist(), values):
-                if patient not in probabilities:
-                    probabilities[patient] = vector.copy()
-                    labels[patient] = label
-                    order.append(patient)
-                else:
-                    probabilities[patient] += vector
-    loader.dataset.sampling_seed = None
-    mean_probabilities = np.stack([probabilities[patient] / bags for patient in order])
-    predictions = mean_probabilities.argmax(-1).tolist()
-    truth = [labels[patient] for patient in order]
+    total_loss = 0.0
+    for batch in loader:
+        batch = move(batch, device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            output = model(
+                batch["gene_ids"], batch["expression"], batch["valid_genes"],
+                batch["context_expression"], batch["cell_mask"],
+            )
+        logits = output["logits"].float()
+        total_loss += float(F.cross_entropy(logits, batch["labels"], reduction="sum"))
+        probabilities.append(logits.softmax(-1).cpu().numpy())
+        truth.extend(batch["labels"].cpu().tolist())
+        order.extend(batch["patient_ids"])
+    probabilities = np.concatenate(probabilities)
+    predictions = probabilities.argmax(-1).tolist()
     rows = pd.DataFrame({"GroundTruth": truth, "prediction": predictions, "patient_id": order})
     for index, name in enumerate(loader.dataset.label_names):
-        rows[f"probability_{name}"] = mean_probabilities[:, index]
-    return classification_metrics(truth, predictions, len(loader.dataset.label_names)), rows
+        rows[f"probability_{name}"] = probabilities[:, index]
+    metrics = classification_metrics(truth, predictions, len(loader.dataset.label_names))
+    metrics["loss"] = total_loss / len(truth)
+    return metrics, rows
 
 
 def main() -> None:
@@ -95,8 +87,6 @@ def main() -> None:
         args.context_genes, args.reuse_hvg,
     )
     splits = {name: dataset.subset(name) for name in ("train", "validation", "test")}
-    if min(len(rows) for rows in dataset.rows.values()) <= args.cells_per_patient:
-        print("Some patients have no larger cell pool than the requested sample; use complete cell pools for fresh subsets.")
     loaders = {
         name: DataLoader(
             subset, batch_size=args.batch_size, shuffle=name == "train",
@@ -143,7 +133,7 @@ def main() -> None:
         import wandb
 
         tracker = wandb.init(project=args.wandb_project, config=vars(args))
-    best_score, stale_epochs = -1.0, 0
+    best_loss, stale_epochs = float("inf"), 0
     history = []
     for epoch in range(args.epochs):
         model.train()
@@ -169,9 +159,10 @@ def main() -> None:
             count = len(batch["patient_ids"])
             total_loss += float(loss.detach()) * count
             total_patients += count
-        validation, _ = evaluate(model, loaders["validation"], device, args.validation_bags, args.seed * 10000)
+        validation, _ = evaluate(model, loaders["validation"], device)
         record = {
             "epoch": epoch + 1, "train_loss": total_loss / total_patients, "learning_rate": lr,
+            "validation_loss": validation["loss"],
             "validation_accuracy": validation["accuracy"], "validation_macro_f1": validation["macro_f1"],
         }
         history.append(record)
@@ -179,13 +170,13 @@ def main() -> None:
         print(record, flush=True)
         if tracker:
             tracker.log(record, step=epoch + 1)
-        if validation["macro_f1"] > best_score:
-            best_score, stale_epochs = validation["macro_f1"], 0
+        if validation["loss"] < best_loss:
+            best_loss, stale_epochs = validation["loss"], 0
             torch.save(
                 {
                     "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                     "labels": dataset.label_names, "epoch": epoch + 1,
-                    "selection_split": "validation", "selection_metric": "macro_f1",
+                    "selection_split": "validation", "selection_metric": "loss",
                     "validation_metrics": validation, "context_genes": context_symbols,
                     "vocab_symbols": symbols, "arguments": vars(args),
                     "model_config": {
@@ -206,10 +197,10 @@ def main() -> None:
                 break
     best = torch.load(output / "best.pt", map_location=device, weights_only=False)
     model.load_state_dict(best["model"])
-    test_metrics, predictions = evaluate(model, loaders["test"], device, args.test_bags, args.seed * 10000 + 5000)
+    test_metrics, predictions = evaluate(model, loaders["test"], device)
     predictions.to_csv(output / "predictions.csv", index=False)
     report = {
-        "best_epoch": best["epoch"], "selection_split": "validation", "selection_metric": "macro_f1",
+        "best_epoch": best["epoch"], "selection_split": "validation", "selection_metric": "loss",
         "validation": best["validation_metrics"], "test": test_metrics, "labels": dataset.label_names,
     }
     (output / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
